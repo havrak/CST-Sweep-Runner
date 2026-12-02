@@ -168,9 +168,19 @@ def renormalise(s_mat: np.ndarray, z_old: float, z_new: float) -> np.ndarray:
 # --------------------------------------------------------------------------- #
 
 def _format_value(z: complex, fmt: str) -> str:
-    """One complex value as two numbers, in the requested representation."""
+    """
+    One complex value as two numbers, in the requested representation.
+
+    Touchstone MA is `magnitude angle` with the standard convention
+    `S = |S| * exp(+j*angle)`. The angle is therefore `np.angle(z)` unmodified:
+    negating it would write the conjugate, which reads back as the complex
+    conjugate of the measured value and reverses the phase trend.
+
+    CST's own VBA export helper (`GetPhase`) returns the same un-negated atan2
+    result, so this matches what the reference export produces.
+    """
     if fmt == "MA":
-        return f"{abs(z):.15g} {-np.angle(z, deg=True):.15g}"
+        return f"{abs(z):.15g} {np.angle(z, deg=True):.15g}"
     if fmt == "RI":
         return f"{z.real:.15g} {z.imag:.15g}"
     raise ValueError(f"unknown format {fmt!r}; expected 'MA' or 'RI'")
