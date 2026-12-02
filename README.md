@@ -1,13 +1,16 @@
 # CST Sweep Runner
 
-Drives CST Microwave Studio parametric sweeps from Python. Using  [JustArri/py4cst](https://github.com/JustArri/py4cst/tree/main) library. This project is expecitely designed for when one needs to very large datasets using CST.
+Drives CST Microwave Studio parametric sweeps from Python. Using  [JustArri/py4cst](https://github.com/JustArri/py4cst/tree/main) library. This project is designed for usecases where CST is used to generate a very large dataset - e.g. to train MLP based surrogage models. Code is largely written by DeepSeek V4.1 Flash.
 
+I've needed to create a large dataset to train a neural-network based surrogate model. However, I've run into couple of problems with CST's built-in paramteric sweep.
+- CST Touchstone export has tendency to stall. 
+    - Regardless if it's called using sweep postprocessing or after the sweep finished sometimes export will just stall and restart of entire CST is required. 
+    - I've previously solved this specific problem by using custom [VBA macro](https://github.com/havrak/3d-printed-reflectarray/blob/master/simulations/cst-scripts/vba-macros/cst_export_nonormalization.bas) to handle the export. 
+- Time to "save model" increases rapidly with number of runs. 
+    - I'm not sure what is going on, maybe CST resaves entired results tree, but the more runs are stored (without deleting results) the longer does "saving model" stage take.
+    - This practically means that any sweep with over 1000+ configurations is unusuable, and realistically past 500 it's better to split. This is rather suboptimal since someone needs to manually setup new sweep and thus CST cannot run unattended over long periods (like overnight).
 
-I've needed to create a large dataset to create a neural-network based surrogate model to optimize the design and ran into couple of problems with CST.
-- CST Touchstone export has tendency to stall. Regardless if it's called using sweep postprocessing or after the sweep finished sometimes export will just stall and restart of entire CST is required. I've previously solved this by using custom [VBA macro](https://github.com/havrak/3d-printed-reflectarray/blob/master/simulations/cst-scripts/vba-macros/cst_export_nonormalization.bas) to handle the export.
-- Worse problem is that CST likes to save entire results tree (?) or something like this after each run. If one has just 100 runs all is performant, but when run number starts to approach 1000+ saving model starts to take ages. This is a major problem since it requires using much smaller runs - constantly needing to manage CST and not being able to utilize overnight compute. 
-
-I've tested this only on mine project - unit cell design illuminated by single Floquet port. The code is bit more generic to make it usable for other projects, but can't guarantee anything. 
+I've tested this tool only on one single project - unit cell illuminated by a single Floquet port. The code should be rather generic to make it usable for other projects, but can't guarantee anything. If there is a problem please start an issue.
 
 ## Layout
 
