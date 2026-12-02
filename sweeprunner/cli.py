@@ -52,6 +52,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="suppress the per-run line")
     parser.add_argument("--loud", action="store_true",
                         help="let CST show its own dialogs")
+    parser.add_argument("--stages", action="store_true",
+                        help="poll CST for its solver stage and print changes. "
+                             "Verbose on a large sweep; useful for a slow or "
+                             "stuck solve.")
+    parser.add_argument("--stage-poll", type=float, default=2.0,
+                        help="stage polling interval in seconds")
     parser.add_argument("--cst-install", type=Path, default=None,
                         help="CST install directory, e.g. "
                              "'C:/Program Files/CST Studio Suite 2026'. "
@@ -82,6 +88,8 @@ def main(argv: list[str] | None = None) -> int:
             stop_on_error=args.stop_on_error,
             quiet=not args.loud,
             cst_install=args.cst_install,
+            report_stages=args.stages,
+            stage_poll_s=args.stage_poll,
         )
     except RuntimeError as exc:
         # Environment problems (missing CST, shadowed py4cst) are reported

@@ -156,6 +156,27 @@ GUI.
 the same tab-separated, fully quoted format the data processor already reads. A
 crashed or aborted sweep therefore leaves a valid partial result set.
 
+## Solver stage reporting
+
+`--stages` polls CST for its current solver stage and prints changes:
+
+```
+  run    17  stage: Adaptive meshing  pass 2
+  run    17  stage: Solving
+  run    17  stage: Storing results
+```
+
+Off by default: on a 3000-run sweep it produces far more lines than the per-run
+output it accompanies. Useful when a solve is unexpectedly slow or appears stuck,
+or when the run count is small.
+
+The stage summary is built from whatever `get_solver_run_info()` returns. Its
+keys are not documented and differ between solver types, so the summariser looks
+for the common ones and falls back to printing the raw dictionary — which is what
+shows the actual key names if they turn out to be different.
+
+The GUI exposes the same thing as a "Show solver stages" checkbox.
+
 ## Session reuse
 
 The project is opened once and held for the whole sweep. Opening costs several

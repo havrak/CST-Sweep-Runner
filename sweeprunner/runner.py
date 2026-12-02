@@ -214,6 +214,8 @@ def run_sweep(
     stop_on_error: bool = False,
     quiet: bool = True,
     cst_install: str | Path | None = None,
+    report_stages: bool = False,
+    stage_poll_s: float = 2.0,
 ) -> SweepResult:
     """
     Execute a sweep and write the results.
@@ -230,6 +232,13 @@ def run_sweep(
         Run CST without its own dialogs.
     cst_install
         CST installation directory. Resolved automatically when omitted.
+    report_stages
+        Poll CST for its solver stage during each solve and print changes. Off by
+        default: on a 3000-run sweep it would produce far more lines than the
+        per-run output it accompanies. Useful when debugging a slow or stuck
+        solve, or when the number of runs is small.
+    stage_poll_s
+        How often to poll for the stage, in seconds.
     """
     spec.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -276,6 +285,9 @@ def run_sweep(
         print(f"format    : {spec.touchstone.format}, "
               f"reference: "
               f"{spec.touchstone.ref_ohms if spec.touchstone.renormalises else 'CST default'}")
+        print(f"solver    : {session.active_solver_name()}")
+        if report_stages:
+            print(f"stages    : polling every {stage_poll_s:g} s")
         print()
 
         # ---- the loop ----
@@ -285,7 +297,15 @@ def run_sweep(
 
             try:
                 session.apply(values)
-                record.solve_seconds = session.solve()
+
+                if report_stages:
+                    def on_stage(stage: str, _rid: int = run_id) -> None:
+                        print(f"  run {_rid:5d}  stage: {stage}", flush=True)
+
+                    record.solve_seconds = session.solve_with_progress(
+                        on_stage=on_stage, poll_s=stage_poll_s)
+                else:
+                    record.solve_seconds = session.solve()
 
                 s_mat, freqs, ref_ohms = capture_s_matrix(
                     session, terms, n_ports,
@@ -297,7 +317,7 @@ def run_sweep(
                     ref_ohms = spec.touchstone.ref_ohms
 
                 out_path = spec.output_dir / (
-                    f"{spec.prefix}-{run_id:04d}{extension}"
+                    f"{spec.prefix}-RunID_{run_id:04d}{extension}"
                 )
                 write_touchstone(
                     out_path,

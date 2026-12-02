@@ -29,7 +29,7 @@ import re
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from . import discovery
 
@@ -58,6 +58,49 @@ _ADAPTIVE_RE = re.compile(r"[\\/]Adaptive Meshing[\\/]", re.IGNORECASE)
 def _is_adaptive_pass(item: str) -> bool:
     """Whether a tree item is an intermediate adaptive-meshing result."""
     return bool(_ADAPTIVE_RE.search(item))
+
+
+def _summarise_run_info(info: dict) -> str:
+    """
+    One line describing a solver run-info dictionary.
+
+    The keys are not documented and differ between solver types, so this looks for
+    the ones that usually carry the stage and progress, and falls back to dumping
+    whatever is present. Guessing a fixed key would break silently on a solver
+    that names things differently.
+    """
+    if not info:
+        return "(no solver status available)"
+
+    # Keys that carry the stage, in the order worth trying. Compared
+    # case-insensitively because CST's own capitalisation varies by version.
+    lowered = {str(k).lower(): v for k, v in info.items()}
+
+    stage = None
+    for key in ("solverstage", "stage", "status", "solverstatus", "state"):
+        if key in lowered and lowered[key] not in (None, ""):
+            stage = str(lowered[key])
+            break
+
+    parts: list[str] = []
+    if stage:
+        parts.append(stage)
+
+    for key, label in (("pass", "pass"),
+                       ("currentpass", "pass"),
+                       ("progress", "progress"),
+                       ("percentage", "%"),
+                       ("solvertime", "solver s")):
+        if key in lowered and lowered[key] not in (None, ""):
+            parts.append(f"{label} {lowered[key]}")
+
+    if parts:
+        return "  ".join(parts)
+
+    # Nothing recognised: show the raw dictionary so the keys are visible and the
+    # summariser can be extended rather than guessed at.
+    rendered = ", ".join(f"{k}={v}" for k, v in info.items())
+    return f"raw: {rendered}"
 
 
 def _require_cst():
@@ -226,6 +269,65 @@ class CstSession:
         elapsed = time.perf_counter() - started
         self._solver_runs += 1
         return elapsed
+
+    def solve_with_progress(
+        self,
+        on_stage: "Callable[[str], None] | None" = None,
+        poll_s: float = 2.0,
+    ) -> float:
+        """
+        Run the solver, polling for its current stage and reporting changes.
+
+        `run_solver()` blocks and reports nothing, so a long solve is silent. This
+        starts the solver and polls `get_solver_run_info()`, calling `on_stage`
+        whenever the reported stage changes.
+
+        The returned dictionary from CST is not documented and its keys vary
+        between solver types, so the whole dictionary is passed through rather
+        than a guessed subset. `on_stage` receives a one-line summary of it.
+        """
+        started = time.perf_counter()
+        self._modeler.start_solver()
+
+        last_stage: str | None = None
+        while self.is_solving():
+            info = self.solver_run_info()
+            stage = _summarise_run_info(info)
+            if stage != last_stage:
+                if on_stage is not None:
+                    on_stage(stage)
+                last_stage = stage
+            time.sleep(poll_s)
+
+        # One final read after the solver stops, so the terminal state is logged
+        # rather than the last intermediate one.
+        if on_stage is not None:
+            final = _summarise_run_info(self.solver_run_info())
+            if final != last_stage:
+                on_stage(final)
+
+        elapsed = time.perf_counter() - started
+        self._solver_runs += 1
+        return elapsed
+
+    def solver_run_info(self) -> dict:
+        """
+        Whatever CST reports about the current or last solver run.
+
+        Returned unmodified: the key names are not documented and differ between
+        solver types, so filtering here would risk discarding the useful field.
+        """
+        try:
+            return self._modeler.get_solver_run_info() or {}
+        except Exception:  # noqa: BLE001 - informational only
+            return {}
+
+    def active_solver_name(self) -> str:
+        """Name of the solver that would run, e.g. 'HF Frequency Domain'."""
+        try:
+            return self._modeler.get_active_solver_name()
+        except Exception:  # noqa: BLE001
+            return "unknown"
 
     def start_solver(self) -> None:
         """Start the solver without waiting. Pair with `is_solving`."""

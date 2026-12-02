@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sweeprunner"
+version = "0.1.0"
+description = "Parametric sweep automation for CST Microwave Studio"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.24",
+    # py4cst is a git submodule rather than a published distribution, so it is
+    # installed from its local path. See README.
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+sweep-runner-cli = "sweeprunner.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sweeprunner*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

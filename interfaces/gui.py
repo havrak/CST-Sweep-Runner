@@ -19,114 +19,18 @@ from __future__ import annotations
 import queue
 import threading
 import tkinter as tk
-from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-import numpy as np
-
+from interfaces.rows import ParameterRow, row_from_spec as _row_from_spec
 from sweeprunner.runner import RunRecord, run_sweep
 from sweeprunner.spec import (
-    ParameterSpec,
     SpecError,
     SweepSpec,
     TouchstoneSpec,
     parse_spec,
     save_spec,
 )
-
-
-# --------------------------------------------------------------------------- #
-# Editable parameter row
-# --------------------------------------------------------------------------- #
-
-@dataclass
-class ParameterRow:
-    """One row of the parameter table, as edited in the GUI."""
-
-    name: str = ""
-    mode: str = "linear"          # "points" | "linear" | "log"
-    start: str = ""
-    stop: str = ""
-    step: str = ""
-    count: str = ""
-    points: str = ""
-
-    def to_spec(self) -> ParameterSpec:
-        """Convert the row into a ParameterSpec, raising SpecError on bad input."""
-        if not self.name.strip():
-            raise SpecError("a parameter row has no name")
-
-        if self.mode == "points":
-            raw = [chunk for chunk in self.points.replace(",", " ").split()
-                   if chunk]
-            if not raw:
-                raise SpecError(f"{self.name}: no points given")
-            values = np.asarray([float(chunk) for chunk in raw], dtype=float)
-            origin = None
-
-        else:
-            if not self.start.strip() or not self.stop.strip():
-                raise SpecError(f"{self.name}: start and stop are required")
-            start = float(self.start)
-            stop = float(self.stop)
-
-            # The declaration is recorded so a save writes the compact range form
-            # back rather than unrolling it into a point list. This is what keeps
-            # a log sweep of 100 points as four readable lines.
-            origin = {"scale": self.mode, "start": start, "stop": stop}
-
-            if self.mode == "log":
-                if not self.count.strip():
-                    raise SpecError(f"{self.name}: log scale needs a count")
-                count = int(self.count)
-                origin["count"] = count
-                values = np.geomspace(start, stop, count)
-            else:
-                if self.step.strip():
-                    step = float(self.step)
-                    origin["step"] = step
-                    n = int(np.floor((stop - start) / step + 1e-9)) + 1
-                    values = start + step * np.arange(max(n, 0))
-                elif self.count.strip():
-                    count = int(self.count)
-                    origin["count"] = count
-                    values = np.linspace(start, stop, count)
-                else:
-                    raise SpecError(f"{self.name}: linear scale needs step or count")
-
-        return ParameterSpec(
-            name=self.name.strip(), values=values, origin=origin)
-
-
-def _row_from_spec(param: ParameterSpec) -> "ParameterRow":
-    """
-    Build an editable row from a ParameterSpec.
-
-    A parameter that was declared as a range is restored as a range, with its
-    start/stop/step or count filled in. Only genuinely explicit point lists land
-    in the points field. Flattening everything to points would destroy the
-    declaration and make the next save unreadable.
-    """
-    origin = param.origin
-    if origin is None:
-        return ParameterRow(
-            name=param.name,
-            mode="points",
-            points=" ".join(f"{v:g}" for v in param.values),
-        )
-
-    def text(value) -> str:
-        return f"{float(value):g}"
-
-    return ParameterRow(
-        name=param.name,
-        mode=str(origin.get("scale", "linear")),
-        start=text(origin.get("start", "")),
-        stop=text(origin.get("stop", "")),
-        step=text(origin["step"]) if "step" in origin else "",
-        count=str(int(origin["count"])) if "count" in origin else "",
-    )
 
 
 # --------------------------------------------------------------------------- #
@@ -149,6 +53,7 @@ class SweepRunnerApp(ttk.Frame):
         self.prefix = tk.StringVar(value="MWS-sweep")
         self.ts_format = tk.StringVar(value="MA")
         self.ref_ohms = tk.StringVar()
+        self.show_stages = tk.BooleanVar(value=False)
 
         self.rows: list[ParameterRow] = [ParameterRow()]
         self._selected_row = 0
@@ -238,6 +143,10 @@ class SweepRunnerApp(ttk.Frame):
             row=0, column=2, sticky="w", padx=(12, 0))
         ttk.Entry(ts, textvariable=self.ref_ohms, width=10).grid(
             row=0, column=3, sticky="w", padx=4)
+
+        ttk.Checkbutton(ts, text="Show solver stages (verbose)",
+                        variable=self.show_stages).grid(
+            row=0, column=4, sticky="w", padx=(16, 0))
 
         # ---- status ----
         status = ttk.LabelFrame(self, text="Status", padding=8)
@@ -532,7 +441,12 @@ class SweepRunnerApp(ttk.Frame):
 
         def worker() -> None:
             try:
-                run_sweep(spec, progress=self._post_progress, quiet=True)
+                run_sweep(
+                    spec,
+                    progress=self._post_progress,
+                    quiet=True,
+                    report_stages=self.show_stages.get(),
+                )
             except Exception as exc:  # noqa: BLE001
                 self._queue.put(("error", str(exc)))
             finally:
@@ -542,13 +456,21 @@ class SweepRunnerApp(ttk.Frame):
         self._worker.start()
 
     def _post_progress(self, record: RunRecord, done: int, total: int) -> None:
-        """Called from the worker thread; hands the line to the main thread."""
-        status = "ok" if record.ok else "FAIL"
+        """
+        Called from the worker thread; hands the line to the main thread.
+
+        The parameter values are included so the log is self-contained: without
+        them a failed run can only be identified by looking up its ID elsewhere.
+        """
+        status = "ok  " if record.ok else "FAIL"
+        rendered = "  ".join(f"{k}={v:g}" for k, v in record.values.items())
         self._queue.put((
             "log",
-            f"run {record.run_id:5d}  {status:4s}  "
-            f"{record.solve_seconds:6.1f} s   [{done}/{total}]",
+            f"run {record.run_id:5d}  {status}  "
+            f"{record.solve_seconds:6.1f} s  {rendered}  [{done}/{total}]",
         ))
+        if not record.ok:
+            self._queue.put(("log", f"         error: {record.error}"))
 
     def _abort_run(self) -> None:
         self._abort.set()
