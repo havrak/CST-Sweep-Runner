@@ -1,0 +1,95 @@
+"""
+Headless entry point.
+
+    python -m sweeprunner.cli --spec examples/sweep_example.toml --dry-run
+    python -m sweeprunner.cli --spec examples/sweep_example.toml
+
+`--dry-run` parses the spec, prints the run count and the first few
+configurations, and exits without touching CST. That is the cheap check that the
+ordering and point generation are what you intended before committing to a run
+that may take hours.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .runner import default_progress, run_sweep
+from .spec import SpecError, copy_spec_to_output, parse_spec
+
+
+def _print_preview(spec, limit: int = 5) -> None:
+    """Show the first few configurations so the ordering is visible."""
+    print(f"\n{spec.summary()}")
+    print(f"project : {spec.project_path}")
+    print(f"output  : {spec.output_dir}")
+    print(f"terms   : {'discovered at runtime' if spec.touchstone.discovers_terms else spec.touchstone.terms}")
+    print(f"format  : {spec.touchstone.format}, "
+          f"ref_ohms: {spec.touchstone.ref_ohms if spec.touchstone.renormalises else 'CST default'}")
+
+    print(f"\nfirst {limit} configurations (fastest-varying parameter last on each line):")
+    for run_id, values in spec.combinations():
+        rendered = "  ".join(f"{k}={v:g}" for k, v in values.items())
+        print(f"  run {run_id:5d}  {rendered}")
+        if run_id >= limit:
+            break
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--spec", type=Path, required=True,
+                        help="TOML sweep definition")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="parse and preview, do not run CST")
+    parser.add_argument("--stop-on-error", action="store_true",
+                        help="abort on the first solver failure")
+    parser.add_argument("--no-progress", action="store_true",
+                        help="suppress the per-run line")
+    parser.add_argument("--loud", action="store_true",
+                        help="let CST show its own dialogs")
+    parser.add_argument("--cst-install", type=Path, default=None,
+                        help="CST install directory, e.g. "
+                             "'C:/Program Files/CST Studio Suite 2026'. "
+                             "Resolved automatically when omitted.")
+    args = parser.parse_args(argv)
+
+    try:
+        spec = parse_spec(args.spec)
+    except (FileNotFoundError, SpecError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    _print_preview(spec)
+
+    if args.dry_run:
+        print("\ndry run: nothing executed")
+        return 0
+
+    # A result set should carry its own definition.
+    copied = copy_spec_to_output(spec)
+    if copied is not None:
+        print(f"\ncopied spec to {copied}")
+
+    try:
+        result = run_sweep(
+            spec,
+            progress=(None if args.no_progress else default_progress),
+            stop_on_error=args.stop_on_error,
+            quiet=not args.loud,
+            cst_install=args.cst_install,
+        )
+    except RuntimeError as exc:
+        # Environment problems (missing CST, shadowed py4cst) are reported
+        # without a traceback: they are setup errors, not bugs in the sweep.
+        print(f"\nerror: {exc}", file=sys.stderr)
+        return 1
+
+    return 0 if result.n_failed == 0 else 2
+
+if __name__ == "__main__":
+    raise SystemExit(main())

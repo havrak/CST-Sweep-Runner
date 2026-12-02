@@ -1,0 +1,83 @@
+# Example sweep definition.
+#
+# Order matters: the FIRST [[parameter]] varies FASTEST, the last varies
+# slowest. Here `a` is swept densely within each fixed geometry, which matches
+# the layout of the existing dataset.
+#
+# Relative paths are resolved against this file's directory, so the whole
+# directory can be moved.
+
+[project]
+path = "../../feasibility_study.cst"
+
+
+[output]
+dir = "out"
+prefix = "MWS-sweep-01"
+
+
+[output.touchstone]
+# Leave `terms` out entirely and the runner discovers every S-parameter in the
+# results tree and writes the whole matrix. That is the normal case and needs no
+# knowledge of whether the port is Floquet, waveguide or discrete.
+#
+# Specify terms only when discovery cannot be trusted, e.g. when the tree
+# contains S-parameters from more than one port group:
+#
+# terms = ["SZmax(1),Zmax(1)", "SZmax(1),Zmax(2)",
+#          "SZmax(2),Zmax(1)", "SZmax(2),Zmax(2)"]
+
+# "MA" is magnitude-angle, "RI" is real-imaginary.
+format = "MA"
+
+# 0 keeps CST's own reference impedance, which for a Floquet port is the
+# free-space wave impedance. Set a positive number to renormalise, e.g. 50.0.
+#
+# Zero rather than null because TOML has no null: `ref_ohms = null` is a parse
+# error, so the file would not survive a save-and-reload through the GUI.
+ref_ohms = 0
+
+
+# --- swept parameters, fastest first ---------------------------------------
+
+# Tuning variable: explicit point list, because the interesting range is not
+# uniformly spaced.
+
+
+# Height: linear range by step. The step is inclusive of `stop` when it lands
+# exactly, otherwise the last point below it.
+
+[[parameter]]
+name = "H_base"
+points = [0.6]
+
+[[parameter]]
+name = "H_pillar"
+points = [12]
+
+[[parameter]]
+name = "epsilon_r"
+points = [4.5]
+
+[[parameter]]
+name = "ratio"
+points = [1.0]
+
+# Logarithmic example, for a parameter spanning decades. Needs `count` rather
+# than `step`, because equal steps in log space are not equal steps in linear
+# space.
+#
+# [[parameter]]
+# name = "infill"
+# scale = "log"
+# start = 0.01
+# stop = 1.0
+# count = 12
+
+[[parameter]]
+name = "a"
+scale = "linear"
+start = 0.4
+stop = 2
+step = 0.025
+# points = [0.40, 0.60, 0.80, 1.00, 1.20, 1.40, 1.60, 1.80, 2.00, 2.20]
