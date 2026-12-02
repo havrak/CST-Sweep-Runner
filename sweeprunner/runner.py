@@ -59,7 +59,14 @@ ProgressCallback = Callable[[RunRecord, int, int], None]
 
 
 def default_progress(record: RunRecord, done: int, total: int) -> None:
-    """One line per run, showing the configuration so a failure is traceable."""
+    """
+    One line per run, carrying the full configuration.
+
+    The parameter values are printed on every line rather than only at the start
+    of the sweep: a log that says "run 1847 FAIL" without saying which geometry
+    failed is unusable on a 3000-run sweep, because the mapping from run ID back
+    to configuration lives in a separate file.
+    """
     status = "ok  " if record.ok else "FAIL"
     rendered = "  ".join(f"{k}={v:g}" for k, v in record.values.items())
     print(f"  run {record.run_id:5d}  {status}  "

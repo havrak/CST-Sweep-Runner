@@ -99,6 +99,36 @@ class ParameterRow:
             name=self.name.strip(), values=values, origin=origin)
 
 
+def _row_from_spec(param: ParameterSpec) -> "ParameterRow":
+    """
+    Build an editable row from a ParameterSpec.
+
+    A parameter that was declared as a range is restored as a range, with its
+    start/stop/step or count filled in. Only genuinely explicit point lists land
+    in the points field. Flattening everything to points would destroy the
+    declaration and make the next save unreadable.
+    """
+    origin = param.origin
+    if origin is None:
+        return ParameterRow(
+            name=param.name,
+            mode="points",
+            points=" ".join(f"{v:g}" for v in param.values),
+        )
+
+    def text(value) -> str:
+        return f"{float(value):g}"
+
+    return ParameterRow(
+        name=param.name,
+        mode=str(origin.get("scale", "linear")),
+        start=text(origin.get("start", "")),
+        stop=text(origin.get("stop", "")),
+        step=text(origin["step"]) if "step" in origin else "",
+        count=str(int(origin["count"])) if "count" in origin else "",
+    )
+
+
 # --------------------------------------------------------------------------- #
 # The window
 # --------------------------------------------------------------------------- #
@@ -423,14 +453,10 @@ class SweepRunnerApp(ttk.Frame):
         self.ref_ohms.set(f"{spec.touchstone.ref_ohms:g}"
                           if spec.touchstone.renormalises else "")
 
-        self.rows = [
-            ParameterRow(
-                name=param.name,
-                mode="points",
-                points=" ".join(f"{v:g}" for v in param.values),
-            )
-            for param in spec.parameters
-        ]
+        # Rows are populated in whatever form the file used. A range stays a
+        # range, so saving writes the same compact declaration back instead of
+        # unrolling it into a point list.
+        self.rows = [_row_from_spec(param) for param in spec.parameters]
         self._selected_row = 0
 
         self._render_rows()
