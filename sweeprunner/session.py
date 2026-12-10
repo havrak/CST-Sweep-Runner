@@ -478,6 +478,24 @@ class CstSession:
 
     # -- lifecycle ------------------------------------------------------- #
 
+    def clear_results(self) -> None:
+        """
+        Delete every result in the project, keeping the model and its parameters.
+
+        CST keeps each solved run in the live results tree for the lifetime of
+        the project, not only in the saved file, so the 'saving model' stage of
+        a run grows as a sweep progresses and eventually dominates the run time.
+        `save(include_results=False)` does not help: it only controls what is
+        written to the .cst file, while the accumulation happens in memory.
+
+        Everything this project produces is written to disk by the runner
+        (Touchstone files, navigator CSV) and `capture_s_matrix` reads
+        `run_id=0`, which is the *current* run, so no earlier result is ever
+        read back. Calling this between runs -- before the next solve -- is
+        therefore safe.
+        """
+        self._project.delete_results()
+
     def save(self, path: str | Path | None = None, include_results: bool = False) -> None:
         """
         Save the project.

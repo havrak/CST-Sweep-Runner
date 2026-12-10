@@ -244,6 +244,32 @@ GUI.
 the same tab-separated, fully quoted format the data processor already reads. A
 crashed or aborted sweep therefore leaves a valid partial result set.
 
+## Existing results are not overwritten
+
+A sweep does not resume. Run IDs always start at 1 and the navigator CSV is opened
+for writing rather than appended to, so pointing a second sweep at a directory
+that already holds results replaces them one file at a time, with no prompt and no
+way back.
+
+Because that is easy to do by accident (same output directory, slightly edited
+spec) and expensive on a sweep that takes hours, `run_sweep` checks first:
+
+- `existing_results(spec)` lists the files this spec would clobber -- the
+  navigator CSV plus `{prefix}-RunID_*`. Files from a *different* prefix are
+  ignored, because the writer never touches them.
+- If the list is non-empty, `run_sweep` raises `SpecError` before CST is opened,
+  naming the count and one example file.
+- `--overwrite` on the CLI, `overwrite=True` in the API, or confirming the
+  warning dialog in the GUI allows it.
+
+## Stopping a sweep
+
+`Abort` (and `should_stop` in the API) is polled *between* runs. A solve already
+in flight is not interrupted -- CST's abort is not wired up -- so the button means
+"finish this configuration, then stop". The runs completed so far stay on disk and
+their navigator rows are already flushed, so a stop produces a usable partial
+result set rather than a corrupt one.
+
 ## Solver stage reporting
 
 `--stages` polls CST for its current solver stage and prints changes:
@@ -274,8 +300,59 @@ sweep.
 `StartMode.ExistingOrNew` attaches to a running CST instance when one is
 available, so the GUI picks up whatever you have open by hand.
 
-`save(include_results=False)` is the default on purpose: accumulating results in
-the project file is what makes CST slow down dramatically as a sweep progresses.
+`save(include_results=False)` is the default on purpose: it keeps the `.cst` file
+small. It does not prevent the in-memory result tree from growing -- see
+[The model-saving stage grows with the sweep](#the-model-saving-stage-grows-with-the-sweep).
+
+## The model-saving stage grows with the sweep
+
+CST keeps the results of *every* solved run in the live results tree for the
+lifetime of the project, not just in the saved file. The `saving model` stage
+therefore gets longer with each run and on a long sweep ends up costing more than
+the solve. This is a property of the session, not of the sweep runner.
+
+`save(include_results=False)` is still the default -- it keeps the `.cst` file
+small -- but it does **not** stop the accumulation, because the growth happens in
+memory before anything is written.
+
+What does work is dropping the tree periodically:
+
+```
+python sweep-runner.py --cli spec.toml --clear-results-every 50
+```
+
+`run_sweep(..., clear_results_every=50)` is the API equivalent, and the GUI has a
+"Clear CST results once ... successful runs have accumulated" field. It calls
+`CstSession.clear_results()`, which wraps CST's `DeleteResults`.
+
+Independently of that interval, the tree is emptied **once before the first
+run**. A new session does not imply an empty project: the `.cst` file carries
+the results of every earlier session, so a sweep started on top of them pays
+their model-saving cost and grows a tree that mixes two sweeps. Clearing up
+front costs a second or so, once.
+
+The periodic check runs at the **start** of each run, not at the end. Once N
+successful runs have accumulated, the tree is emptied before the next solve
+begins. Two consequences:
+
+- The last run of the sweep is never followed by a clear, so its results are
+  still there to browse in CST when the sweep finishes.
+- The clear is paid before the solve rather than after it, so it never delays
+  the point at which a run's data is on disk.
+
+Safety:
+
+- Nothing is read back from an earlier run. Every Touchstone file and navigator
+  row is already on disk, the S-parameter item names are resolved once before
+  the loop, and `capture_s_matrix` reads `run_id=0`, which is the *current* run
+  (confirmed by CST's own GUI), not the first.
+- Only successful runs count towards the interval, so N means "N results added
+  to the output directory".
+- A failed clear is printed as a warning and does not fail the sweep; the
+  counter is reset anyway, so a persistent failure is reported once per interval
+  rather than on every run.
+- What is lost is CST's in-session result history -- the run IDs you can browse in
+  the GUI. The files in the output directory are unaffected.
 
 ## Failure handling
 

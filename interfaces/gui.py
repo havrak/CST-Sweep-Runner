@@ -30,7 +30,7 @@ from interfaces.rows import (
     symbols_from_text,
     symbols_to_text,
 )
-from sweeprunner.runner import RunRecord, run_sweep
+from sweeprunner.runner import RunRecord, existing_results, run_sweep
 from sweeprunner.spec import (
     SpecError,
     SweepSpec,
@@ -57,10 +57,11 @@ class SweepRunnerApp(ttk.Frame):
 
         self.project_path = tk.StringVar()
         self.output_dir = tk.StringVar()
-        self.prefix = tk.StringVar(value="MWS-sweep")
+        self.prefix = tk.StringVar(value="sweep")
         self.ts_format = tk.StringVar(value="MA")
         self.ref_ohms = tk.StringVar()
         self.show_stages = tk.BooleanVar(value=False)
+        self.clear_every = tk.StringVar(value="5")
 
         self.rows: list[ParameterRow] = [ParameterRow()]
         self._selected_row = 0
@@ -106,11 +107,39 @@ class SweepRunnerApp(ttk.Frame):
         params = ttk.LabelFrame(self, text="Parameters", padding=8)
         params.grid(row=row, column=0, sticky="nsew", pady=(0, 8))
         params.columnconfigure(0, weight=1)
-        self.rowconfigure(row, weight=1)
+        params.rowconfigure(0, weight=1)
         row += 1
 
-        self.table = ttk.Frame(params)
-        self.table.grid(row=0, column=0, sticky="nsew")
+        # The parameter list grows without bound, so it lives on a canvas with a
+        # scrollbar. Without one, the fifth row onwards is pushed out of the
+        # window and cannot be reached at all -- not even by resizing, since the
+        # section does not expand.
+        table_wrap = ttk.Frame(params)
+        table_wrap.grid(row=0, column=0, sticky="nsew")
+        table_wrap.columnconfigure(0, weight=1)
+        table_wrap.rowconfigure(0, weight=1)
+
+        canvas_bg = ttk.Style().lookup("TFrame", "background") or "#d9d9d9"
+        self.table_canvas = tk.Canvas(
+            table_wrap, height=190, highlightthickness=0, borderwidth=0,
+            background=canvas_bg)
+        self.table_canvas.grid(row=0, column=0, sticky="nsew")
+
+        self.table_scroll = ttk.Scrollbar(
+            table_wrap, orient="vertical", command=self.table_canvas.yview)
+        self.table_scroll.grid(row=0, column=1, sticky="ns")
+        self.table_canvas.configure(yscrollcommand=self.table_scroll.set)
+
+        self.table = ttk.Frame(self.table_canvas)
+        self._table_window = self.table_canvas.create_window(
+            (0, 0), window=self.table, anchor="nw")
+
+        # The canvas cannot know how tall its content is until the content says
+        # so, and adding or removing a parameter row changes that again.
+        self.table.bind("<Configure>", self._on_table_configure)
+        self.table_canvas.bind("<Configure>", self._on_canvas_configure)
+        self._bind_table_wheel()
+
         self.table.columnconfigure(1, weight=1)
 
         headers = ["Name", "Mode", "Start", "Stop", "Step", "Count", "Points"]
@@ -122,7 +151,7 @@ class SweepRunnerApp(ttk.Frame):
         self._render_rows()
 
         buttons = ttk.Frame(params)
-        buttons.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        buttons.grid(row=1, column=0, sticky="w", pady=(13, 0))
         ttk.Button(buttons, text="+ Add", command=self._add_row).pack(side="left")
         ttk.Button(buttons, text="\u2212 Remove",
                    command=self._remove_row).pack(side="left", padx=4)
@@ -191,6 +220,23 @@ class SweepRunnerApp(ttk.Frame):
                         variable=self.show_stages).grid(
             row=0, column=4, sticky="w", padx=(16, 0))
 
+        # CST keeps every solved run in the live results tree, so the model-saving
+        # stage grows with the sweep and eventually dominates the run time. The
+        # in-session history is worth discarding periodically; the Touchstone
+        # files it was derived from are already on disk. Checked at the start of a
+        # run, so the final run's results stay browsable in CST. The tree is
+        # emptied once before the first run whatever this value says, because a
+        # new session does not mean the project is empty.
+        ttk.Label(ts, text="Clear CST results once").grid(
+            row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Spinbox(ts, from_=0, to=1000000, increment=10, width=8,
+                    textvariable=self.clear_every).grid(
+            row=1, column=1, sticky="w", padx=4, pady=(8, 0))
+        ttk.Label(ts, text="successful runs have accumulated "
+                           "(cleared before the first run regardless; "
+                           "0 = not again)").grid(
+            row=1, column=2, columnspan=3, sticky="w", pady=(8, 0))
+
         # ---- status ----
         status = ttk.LabelFrame(self, text="Status", padding=8)
         status.grid(row=row, column=0, sticky="nsew")
@@ -221,6 +267,68 @@ class SweepRunnerApp(ttk.Frame):
                    command=self._load_toml).pack(side="left")
         ttk.Button(actions, text="Save TOML",
                    command=self._save_toml).pack(side="left", padx=4)
+
+    # -- scrolling the parameter table ------------------------------------ #
+
+    def _on_table_configure(self, _event: "tk.Event | None" = None) -> None:
+        """Tell the canvas how tall the parameter table has become."""
+        self.table_canvas.configure(scrollregion=self.table_canvas.bbox("all"))
+        self._fit_table_width()
+
+    def _on_canvas_configure(self, event: "tk.Event") -> None:
+        """Keep the table as wide as the canvas, so its columns stay usable."""
+        self.table_canvas.itemconfigure(self._table_window, width=event.width)
+        self._fit_table_width()
+
+    def _fit_table_width(self) -> None:
+        """Hide the scrollbar when everything fits, show it otherwise."""
+        canvas_height = self.table_canvas.winfo_height()
+        needed = self.table.winfo_reqheight()
+        if needed > canvas_height:
+            self.table_scroll.grid()
+        else:
+            self.table_scroll.grid_remove()
+            self.table_canvas.yview_moveto(0.0)
+
+    def _bind_table_wheel(self) -> None:
+        """
+        Route the mouse wheel to the table only while the pointer is over it.
+
+        A global binding would steal wheel events from the log pane and from the
+        constants and constraints text boxes. Windows and macOS report wheel
+        motion as <MouseWheel> with a delta in units of 120; X11 reports buttons
+        4 and 5 instead.
+        """
+        def on_wheel(event: "tk.Event") -> str:
+            if event.num == 4:
+                step = -1
+            elif event.num == 5:
+                step = 1
+            else:
+                step = -1 if event.delta > 0 else 1
+            self.table_canvas.yview_scroll(step, "units")
+            return "break"
+
+        def on_enter(_event: "tk.Event") -> None:
+            self.table_canvas.bind_all("<MouseWheel>", on_wheel)
+            self.table_canvas.bind_all("<Button-4>", on_wheel)
+            self.table_canvas.bind_all("<Button-5>", on_wheel)
+
+        def on_leave(event: "tk.Event") -> None:
+            # Tk reports a crossing *between* two windows as a Leave on the parent
+            # with detail NotifyInferior. Moving the pointer from the canvas onto
+            # an entry row -- i.e. exactly where the user wants to scroll -- would
+            # therefore unbind the wheel again. Only a genuine exit counts.
+            if getattr(event, "detail", "") == "NotifyInferior":
+                return
+            self.table_canvas.unbind_all("<MouseWheel>")
+            self.table_canvas.unbind_all("<Button-4>")
+            self.table_canvas.unbind_all("<Button-5>")
+
+        # Enter and leave are bound on the canvas, but wheel events land on the
+        # entry widgets inside it, hence the bind_all indirection.
+        self.table_canvas.bind("<Enter>", on_enter)
+        self.table_canvas.bind("<Leave>", on_leave)
 
     def _render_rows(self) -> None:
         """Rebuild the parameter table from `self.rows`."""
@@ -261,6 +369,8 @@ class SweepRunnerApp(ttk.Frame):
             self._row_widgets.append(widgets)
 
         self._highlight_selection()
+        # The row count just changed, so the scrollable extent did too.
+        self._on_table_configure()
 
     def _select(self, index: int) -> None:
         """Mark a row as selected and redraw the highlight."""
@@ -492,6 +602,39 @@ class SweepRunnerApp(ttk.Frame):
             messagebox.showerror("Sweep definition", str(exc))
             return
 
+        try:
+            clear_every = max(0, int(self.clear_every.get().strip() or "0"))
+        except ValueError:
+            messagebox.showerror("Sweep definition",
+                                 "Clear CST results once: enter a whole number "
+                                 "(0 = not again after the first run).")
+            return
+
+        # Run IDs restart at 1 and the navigator CSV is rewritten, so a sweep into
+        # a directory that already holds results replaces them one file at a time.
+        # That is easy to trigger by accident (same output dir, tweaked spec) and
+        # impossible to undo, so it needs an explicit yes.
+        overwrite = False
+        existing = existing_results(spec)
+        if existing:
+            preview = "\n".join(p.name for p in existing[:5])
+            if len(existing) > 5:
+                preview += f"\n... and {len(existing) - 5} more"
+            if not messagebox.askyesno(
+                "Output directory is not empty",
+                f"{spec.output_dir}\n\n"
+                f"already holds {len(existing)} result file(s) from an earlier "
+                f"sweep:\n\n{preview}\n\n"
+                f"Run IDs restart at 1, so starting now will overwrite them. "
+                f"Overwrite?",
+                icon="warning", default="no",
+            ):
+                self.log.insert("end", "start cancelled: output directory is not "
+                                       "empty\n")
+                self.log.see("end")
+                return
+            overwrite = True
+
         self.log.delete("1.0", "end")
         self._abort.clear()
         self.start_button.configure(state="disabled")
@@ -504,6 +647,9 @@ class SweepRunnerApp(ttk.Frame):
                     progress=self._post_progress,
                     quiet=True,
                     report_stages=self.show_stages.get(),
+                    overwrite=overwrite,
+                    should_stop=self._abort.is_set,
+                    clear_results_every=clear_every,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._queue.put(("error", str(exc)))
@@ -531,8 +677,17 @@ class SweepRunnerApp(ttk.Frame):
             self._queue.put(("log", f"         error: {record.error}"))
 
     def _abort_run(self) -> None:
+        """
+        Ask the sweep to stop after the run that is currently solving.
+
+        The flag is polled by `run_sweep` between runs, not during one, so this
+        cannot cut a solve short -- it only prevents the next configuration from
+        starting. The results gathered so far stay on disk.
+        """
         self._abort.set()
-        self._queue.put(("log", "abort requested; finishing current run"))
+        self.abort_button.configure(state="disabled")
+        self._queue.put(("log", "stop requested; will not start the next "
+                                "configuration. The run in flight finishes first."))
 
     def _drain_queue(self) -> None:
         """Drain worker messages on the main thread."""
@@ -559,8 +714,20 @@ def main(argv: list[str] | None = None) -> int:
     """Launch the GUI."""
     root = tk.Tk()
     root.title("CST Sweep Runner")
-    root.geometry("1000x760")
-    SweepRunnerApp(root)
+    app = SweepRunnerApp(root)
+
+    # The parameter table scrolls inside a fixed-height canvas, but the sections
+    # below it -- the constants panes, the touchstone row and the action buttons
+    # -- are laid out at their natural size and simply get clipped when the
+    # window is shrunk by hand. Taking the frame's requested size as the minimum
+    # keeps them on screen under any font, theme or DPI setting, which a
+    # hard-coded pixel guess would not.
+    root.update_idletasks()
+    min_height = app.winfo_reqheight()
+    min_width = max(app.winfo_reqwidth(), 900)
+
+    root.minsize(min_width, min_height)
+    root.geometry(f"{max(1000, min_width)}x{min_height + 20}")
     root.mainloop()
     return 0
 

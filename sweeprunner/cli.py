@@ -72,6 +72,21 @@ def main(argv: list[str] | None = None) -> int:
                         help="CST install directory, e.g. "
                              "'C:/Program Files/CST Studio Suite 2026'. "
                              "Resolved automatically when omitted.")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="run even though the output directory already holds "
+                             "results from an earlier sweep. Off by default: run "
+                             "IDs restart at 1, so the earlier results would be "
+                             "replaced one file at a time.")
+    parser.add_argument("--clear-results-every", type=int, default=0, metavar="N",
+                        help="drop CST's accumulated results once N successful runs "
+                             "have piled up, checked at the start of each run "
+                             "(0 = never after the first run). CST keeps every solved "
+                             "run in the live results tree, so the model-saving stage "
+                             "grows with the sweep and eventually dominates the run "
+                             "time. The tree is always emptied once before the first "
+                             "run, because the project may already hold results from "
+                             "earlier sessions. Only in-session history is dropped; the "
+                             "Touchstone files stay in the output directory.")
     args = parser.parse_args(argv)
 
     try:
@@ -100,7 +115,13 @@ def main(argv: list[str] | None = None) -> int:
             cst_install=args.cst_install,
             report_stages=args.stages,
             stage_poll_s=args.stage_poll,
+            overwrite=args.overwrite,
+            clear_results_every=args.clear_results_every,
         )
+    except SpecError as exc:
+        # A refused overwrite is a usage problem, not a crash: no traceback.
+        print(f"\nerror: {exc}", file=sys.stderr)
+        return 1
     except RuntimeError as exc:
         # Environment problems (missing CST, shadowed py4cst) are reported
         # without a traceback: they are setup errors, not bugs in the sweep.

@@ -22,6 +22,7 @@ for debugging.
 from __future__ import annotations
 
 import csv
+import glob
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +31,7 @@ from typing import Callable
 import numpy as np
 
 from . import discovery
+from .errors import SpecError
 from .session import CstSession
 from .spec import SweepSpec
 from .touchstone import (
@@ -208,6 +210,44 @@ class SweepResult:
         return [r for r in self.records if not r.ok]
 
 
+def existing_results(spec: SweepSpec) -> list[Path]:
+    """
+    Files in `spec.output_dir` that a fresh sweep of this spec would overwrite.
+
+    Run IDs always restart at 1 and the navigator CSV is opened for writing
+    rather than appended to, so a second sweep into the same directory silently
+    replaces the first one run by run. That is never what is wanted on a sweep
+    that takes hours, so the condition is detected up front and the caller
+    decides: refuse (the default) or overwrite deliberately.
+
+    Only the files this spec would produce are reported. A directory holding
+    results from a *different* prefix is left alone by the writer, so it does
+    not count as a conflict.
+    """
+    if not spec.output_dir.is_dir():
+        return []
+
+    found: list[Path] = []
+    navigator = spec.output_dir / "result_navigator.csv"
+    if navigator.is_file():
+        found.append(navigator)
+
+    pattern = str(spec.output_dir / f"{spec.prefix}-RunID_*")
+    found.extend(sorted(Path(p) for p in glob.glob(pattern)))
+    return found
+
+
+def _refuse_existing(spec: SweepSpec, existing: list[Path]) -> None:
+    """Raise the error that stops a sweep from trampling earlier results."""
+    raise SpecError(
+        f"{spec.output_dir} already contains {len(existing)} result file(s) "
+        f"from an earlier sweep, for example {existing[0].name!r}. "
+        f"Run IDs restart at 1, so running now would overwrite them. "
+        f"Use an empty output directory, or allow it explicitly "
+        f"(run_sweep(..., overwrite=True), CLI --overwrite, GUI confirmation)."
+    )
+
+
 def run_sweep(
     spec: SweepSpec,
     progress: ProgressCallback | None = default_progress,
@@ -216,6 +256,9 @@ def run_sweep(
     cst_install: str | Path | None = None,
     report_stages: bool = False,
     stage_poll_s: float = 2.0,
+    overwrite: bool = False,
+    should_stop: Callable[[], bool] | None = None,
+    clear_results_every: int = 0,
 ) -> SweepResult:
     """
     Execute a sweep and write the results.
@@ -239,7 +282,43 @@ def run_sweep(
         solve, or when the number of runs is small.
     stage_poll_s
         How often to poll for the stage, in seconds.
+    overwrite
+        Proceed even though the output directory already holds results from an
+        earlier sweep. Off by default, because overwriting them is silent and
+        irreversible.
+    should_stop
+        Polled between runs; a true return ends the sweep with the results
+        gathered so far. Checked between runs rather than during one, because a
+        solve in flight is not interruptible from here.
+    clear_results_every
+        Drop CST's accumulated results once N successful runs have piled up,
+        checked at the *start* of each run. 0 (the default) means never again
+        after the initial clear. CST holds every solved run in the live results
+        tree, so the model-saving stage grows with the number of runs already
+        done and starts to dominate the run time on a long sweep; discarding the
+        tree periodically keeps each run at the cost of a short sweep.
+
+        The tree is emptied once before the *first* run regardless of this
+        value. A new session does not imply an empty project: the .cst file
+        carries the results of every earlier session, so a sweep started on top
+        of them pays their model-saving cost and grows a tree that mixes two
+        sweeps.
+
+        Clearing before a solve rather than after it means the last run of the
+        sweep is never followed by a clear, so its results remain browsable in
+        CST. Only in-session history is dropped -- everything is already in
+        `spec.output_dir` -- and a failure to clear is logged rather than raised.
+
+    Raises
+    ------
+    SpecError
+        The output directory already holds results and `overwrite` is false.
     """
+    if not overwrite:
+        existing = existing_results(spec)
+        if existing:
+            _refuse_existing(spec, existing)
+
     spec.output_dir.mkdir(parents=True, exist_ok=True)
 
     result = SweepResult(output_dir=spec.output_dir)
@@ -294,10 +373,61 @@ def run_sweep(
         print(f"solver    : {session.active_solver_name()}")
         if report_stages:
             print(f"stages    : polling every {stage_poll_s:g} s")
+        if clear_results_every > 0:
+            print(f"clearing  : CST results before the first run, then before a "
+                  f"run once {clear_results_every} have accumulated")
+        else:
+            print("clearing  : CST results before the first run, never again "
+                  "(they accumulate for the whole sweep)")
         print()
+
+        # Empty the tree before the first solve, whatever the interval. A fresh
+        # session does not imply an empty project: CST holds the results of
+        # every run ever solved in that .cst file, so a sweep started on top of
+        # them pays the model-saving cost for all of them and grows a tree that
+        # mixes two sweeps. Clearing here costs a second or so, once.
+        try:
+            session.clear_results()
+            print("cleared CST results before the first run", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  warning: could not clear CST results: {exc}", flush=True)
+
+        # Successful runs whose results are sitting in CST's tree. The tree is
+        # emptied at the *start* of a run rather than at the end of one: the
+        # last run of the sweep is then never followed by a clear, so its results
+        # stay browsable in CST afterwards, and the clear is paid before the
+        # solve instead of after it.
+        since_clear = 0
 
         # ---- the loop ----
         for done, (run_id, values) in enumerate(spec.combinations(), start=1):
+            # Polled between runs: a solve already in flight is not interruptible
+            # from here, so the stop takes effect at the next configuration.
+            if should_stop is not None and should_stop():
+                print(f"\nstop requested after {done - 1} run(s); "
+                      f"leaving the partial result set in place", flush=True)
+                break
+
+            # Nothing below reads an earlier run's results: every Touchstone file
+            # and navigator row is already on disk, the S-parameter term names
+            # were resolved once before the loop, and `capture_s_matrix` reads
+            # run_id=0, which is the current run. So the accumulated history can
+            # go before the solve that would otherwise have to save all of it.
+            if clear_results_every and since_clear >= clear_results_every:
+                try:
+                    session.clear_results()
+                    print(f"  cleared CST results before run {run_id} "
+                          f"({since_clear} accumulated run(s) dropped; "
+                          f"kept: {spec.output_dir})", flush=True)
+                except Exception as exc:  # noqa: BLE001
+                    # Warn and carry on: a sweep that cannot clear is merely
+                    # slow, and refusing to run would be worse. The counter is
+                    # reset either way so a persistent failure is reported once
+                    # per interval rather than on every run.
+                    print(f"  warning: could not clear CST results: {exc}",
+                          flush=True)
+                since_clear = 0
+
             record = RunRecord(run_id=run_id, values=values,
                                ok=False, solve_seconds=0.0)
 
@@ -345,6 +475,9 @@ def run_sweep(
                 print(f"  run {run_id:5d}  FAIL  {exc}", flush=True)
 
             result.records.append(record)
+            if record.ok:
+                since_clear += 1
+
             if progress is not None:
                 progress(record, done, total)
 
