@@ -20,15 +20,30 @@ cli       headless entry point
 
 __version__ = "0.1.0"
 
-from .spec import ParameterSpec, SweepSpec, SpecError, TouchstoneSpec, parse_spec
+from .constraints import Constraint, Symbols
+from .errors import SpecError
+from .spec import (
+    ParameterSpec,
+    SweepSpec,
+    TouchstoneSpec,
+    copy_spec_to_output,
+    parse_spec,
+    save_spec,
+    to_toml,
+)
 from .session import CstSession, open_session
 
 __all__ = [
     "CstSession",
+    "Constraint",
     "ParameterSpec",
     "SpecError",
     "SweepSpec",
+    "Symbols",
     "TouchstoneSpec",
+    "copy_spec_to_output",
     "open_session",
     "parse_spec",
+    "save_spec",
+    "to_toml",
 ]

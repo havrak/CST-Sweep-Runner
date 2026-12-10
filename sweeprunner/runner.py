@@ -280,6 +280,12 @@ def run_sweep(
 
         print(f"\n--- sweep: {total} run(s) ---")
         print(f"parameters: {parameter_names}  (first varies fastest)")
+        if spec.constraints:
+            print(f"constraints: {len(spec.constraints)} "
+                  f"({spec.n_filtered} of {spec.n_combinations} combinations "
+                  f"removed as non-viable)")
+            for constraint in spec.constraints:
+                print(f"    {constraint.expr}")
         print(f"output    : {spec.output_dir}")
         print(f"extension : {extension}")
         print(f"format    : {spec.touchstone.format}, "

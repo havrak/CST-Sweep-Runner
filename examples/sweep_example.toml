@@ -81,3 +81,54 @@ start = 0.4
 stop = 2
 step = 0.025
 # points = [0.40, 0.60, 0.80, 1.00, 1.20, 1.40, 1.60, 1.80, 2.00, 2.20]
+
+
+# --- derived symbols and viability constraints ------------------------------
+#
+# `a` and `ratio` are not independent. The ellipse sits inside a square cell of
+# period P, so its bounding box must fit. The pillar is rotated 45 degrees to the
+# array axes, so for a semi-major axis `a` and aspect `ratio = a/b` (b = a/ratio)
+# the axis-aligned bounding box has half-extent sqrt((a**2 + b**2)/2), and
+# requiring that to stay inside P/2 gives
+#
+#     a <= (P/2) * sqrt(2) / sqrt(1 + 1/ratio**2)
+#
+# Without the constraint, a sweep that steps `ratio` over one `a` range computes
+# cells that are geometrically impossible — most of them at small `ratio`, where
+# the limit is tightest — and spends solver time on them.
+#
+# A `[constants]` value is either a number or an expression in quotes. Entries
+# are evaluated in declaration order, so a later one may use an earlier one. An
+# entry that mentions a swept parameter is simply re-evaluated per configuration.
+# Derived symbols are never written to CST; they exist to make constraints
+# readable.
+
+[constants]
+# Fixed for this geometry. `H_base` needs no entry here: it is already a swept
+# parameter above (a single point), so it is in scope automatically. Declaring
+# it again would shadow it and is refused.
+P_ratio = 0.4
+lambda0 = 10                      # 299.792458/30 mm
+P       = "P_ratio * lambda0"     # cell period, mm
+
+# The largest `a` that still fits, as a function of the swept `ratio`.
+a_max   = "P/2 * sqrt(2) / sqrt(1 + 1/ratio**2)"
+
+# A derived symbol may also be a chain of derived symbols. The margin keeps the
+# pillar off the cell edge, which is what the thesis calls the geometric validity
+# clearance; set it to 0 to allow the tangent case.
+clearance = 0.01
+a_limit   = "a_max - clearance"
+
+# Guard expressions are a whitelisted arithmetic subset — no attributes,
+# subscripts, lambdas or imports — so a spec file cannot execute anything. Any
+# number of [[constraint]] blocks may be given; all of them must hold.
+
+[[constraint]]
+expr = "a <= a_limit"
+
+# A second, independent condition looks like this (commented out, since the
+# swept values already satisfy it):
+#
+# [[constraint]]
+# expr = "H_pillar >= 5 and H_pillar <= 12"

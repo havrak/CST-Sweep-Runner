@@ -3,12 +3,15 @@
 Drives CST Microwave Studio parametric sweeps from Python. Using  [JustArri/py4cst](https://github.com/JustArri/py4cst/tree/main) library. This project is designed for usecases where CST is used to generate a very large dataset - e.g. to train MLP based surrogage models. Code is largely written by DeepSeek V4.1 Flash.
 
 I've needed to create a large dataset to train a neural-network based surrogate model. However, I've run into couple of problems with CST's built-in paramteric sweep.
-- CST Touchstone export has tendency to stall. 
-    - Regardless if it's called using sweep postprocessing or after the sweep finished sometimes export will just stall and restart of entire CST is required. 
-    - I've previously solved this specific problem by using custom [VBA macro](https://github.com/havrak/3d-printed-reflectarray/blob/master/simulations/cst-scripts/vba-macros/cst_export_nonormalization.bas) to handle the export. 
-- Time to "save model" increases rapidly with number of runs. 
+- CST Touchstone export has tendency to stall.
+    - Regardless if it's called using sweep postprocessing or after the sweep finished sometimes export will just stall and restart of entire CST is required.
+    - I've previously solved this specific problem by using custom [VBA macro](https://github.com/havrak/3d-printed-reflectarray/blob/master/simulations/cst-scripts/vba-macros/cst_export_nonormalization.bas) to handle the export.
+- Time to "save model" increases rapidly with number of runs.
     - I'm not sure what is going on, maybe CST resaves entired results tree, but the more runs are stored (without deleting results) the longer does "saving model" stage take.
     - This practically means that any sweep with over 1000+ configurations is unusuable, and realistically past 500 it's better to split. This is rather suboptimal since someone needs to manually setup new sweep and thus CST cannot run unattended over long periods (like overnight).
+- CST cannot do a more complex sweeps
+	- Let's say there is a geometry where limit of one parameter is decided by different parameter. If one does sweep across both there will either be configuration where that parameter cannot reach is maximum value (If user is conservative and want's do configure later sweeps to ensure full coverage.) or where that parameter crosses it's maximum value (Thus wasting computation time).
+	- In this project it's possible to enforce conditions upon parameters - thus invalid configurations are not computed.
 
 I've tested this tool only on one single project - unit cell illuminated by a single Floquet port. The code should be rather generic to make it usable for other projects, but can't guarantee anything. If there is a problem please start an issue.
 
@@ -18,26 +21,53 @@ I've tested this tool only on one single project - unit cell illuminated by a si
 sweeprunner/          the library
     session.py        one CST instance, held open across many solves
     spec.py           TOML sweep definitions, point generation, ordering
+    constraints.py    restricted expression evaluator, derived symbols, filters
     runner.py         the sweep loop, run IDs, result capture
     touchstone.py     n-port Touchstone writer, optional renormalisation
     cli.py            headless entry point
 interfaces/
     gui.py            Tkinter front end
+    rows.py           table-row model shared by the GUI
     sweep-runner-cli.py
 sweep-runner.py       default entry point: GUI, or --cli for headless
 examples/
     sweep_example.toml
-tests/                tests, if I decide to write some
-py4cst/               git submodule
+tests/
+lib/py4cst/           git submodule
 ```
 
 ## Setup
 
 ```bash
 git submodule update --init --recursive
-pip install -e vendor/py4cst # I will changes this later to hardlink the module.
+pip install -e lib/py4cst
 pip install -e .
 ```
+
+`pip install -e lib/py4cst` writes a `.pth` file pointing at `lib/py4cst/src`,
+so the submodule's source is what gets imported and edits inside it take effect
+immediately. There is no need for symlinks or hardlinks; for a directory on the
+import path they would achieve nothing that the editable install does not already
+do. `PYTHONPATH=lib/py4cst/src` is the equivalent without installing.
+
+The submodule is already pinned to an exact commit, which is what a submodule
+does. To move the pin, check out the wanted tag inside `lib/py4cst` and commit
+the pointer:
+
+```bash
+cd lib/py4cst && git fetch --tags && git checkout v0.2.0 && cd ../..
+git add lib/py4cst && git commit -m "bump py4cst to v0.2.0"
+```
+
+`git submodule set-branch --branch main` does the opposite: it makes the pin
+follow a branch, so different clones get different code.
+
+Note that `git submodule update` discards uncommitted edits inside `lib/py4cst`
+without asking. Two of the changes this project depends on were made there
+(the x86 install path lookup and `ItemFilter.ONE_D`); if they have to survive,
+they must be committed inside the submodule and pushed to a fork that
+`.gitmodules` points at, or the library has to be vendored rather than
+submoduled.
 
 CST Studio Suite must be installed. Its location is discovered automatically:
 both `C:\Program Files` and `C:\Program Files (x86)` are searched for
@@ -89,7 +119,7 @@ prefix = "MWS-sweep-01"
 
 [output.touchstone]
 format = "MA"
-ref_ohms = null
+ref_ohms = 0
 
 [[parameter]]              # varies FASTEST
 name = "a"
@@ -126,6 +156,61 @@ turn a three-line declaration into hundreds of numbers and hide the intent. The
 compact form is only used when it still regenerates exactly the same values, so a
 spec edited in the GUI falls back to explicit points rather than silently
 changing the sweep.
+
+### Derived symbols and viability constraints
+
+Swept parameters are not always independent. In the unit-cell project the pillar
+is an ellipse rotated 45 degrees to the array axes, sitting in a square cell of
+period `P`; its axis-aligned bounding box has half-extent
+`sqrt((a**2 + b**2)/2)` with `b = a/ratio`, so the semi-major axis is capped by
+
+```
+a <= (P/2) * sqrt(2) / sqrt(1 + 1/ratio**2)
+```
+
+which grows with `ratio`. Sweeping one `a` range across several ratios therefore
+computes cells whose ellipse does not fit, and pays solver time for them.
+
+A spec may carry derived symbols and any number of conditions:
+
+```toml
+[constants]
+P_ratio   = 0.4
+lambda0   = 9.9931                  # 299.792458/30 mm
+P         = "P_ratio * lambda0"
+a_max     = "P/2 * sqrt(2) / sqrt(1 + 1/ratio**2)"
+clearance = 0.01
+a_limit   = "a_max - clearance"
+
+[[constraint]]
+expr = "a <= a_limit"
+```
+
+- A `[constants]` value is either a number or an expression in quotes. Entries
+  are evaluated in declaration order, so a later one may use an earlier one.
+- Any entry may mention a swept parameter; it is then re-evaluated per
+  configuration. Symbols are never written to CST, they only make conditions
+  readable.
+- A `[constants]` name that collides with a swept parameter is refused rather
+  than silently shadowing it. `H_base = 0.6` as a constant while `H_base` is also
+  a `[[parameter]]` is an error; the parameter is already in scope.
+- Every `[[constraint]]` must hold for a configuration to run. All of them are
+  ANDed. Over-filtering to zero runs is allowed but reported.
+- Run IDs are assigned after filtering, so they are contiguous `1..N`. A gap
+  would suggest a run was lost.
+- Names in a condition are checked at parse time; unknown names are an error, so
+  a typo does not silently drop every configuration.
+
+Expressions are evaluated by a whitelisted AST walker, not `eval`. Arithmetic,
+comparisons, `and`/`or`/`not`, and the functions `sqrt, hypot, exp, log, log10,
+log2, sin, cos, tan, asin, acos, atan, atan2, degrees, radians, floor, ceil, abs,
+min, max` are available; constants `pi` and `e` are predefined. Attributes,
+subscripts, lambdas, comprehensions, calls to anything not on that list and
+keyword arguments are rejected with a `SpecError`, so a spec file cannot execute
+code.
+
+The GUI has a "Constants and constraints" panel with one text box for each, and
+re-previews the run count 300 ms after typing stops.
 
 ## Touchstone output
 

@@ -42,13 +42,21 @@ from typing import Any, Iterator
 
 import numpy as np
 
+from .constraints import Constraint, Symbols, check_name_clashes, referenced_names
+from .errors import SpecError
 
-# --------------------------------------------------------------------------- #
-# Errors
-# --------------------------------------------------------------------------- #
-
-class SpecError(ValueError):
-    """A sweep specification is malformed or unsatisfiable."""
+__all__ = [
+    "Constraint",
+    "ParameterSpec",
+    "SpecError",
+    "SweepSpec",
+    "Symbols",
+    "TouchstoneSpec",
+    "copy_spec_to_output",
+    "parse_spec",
+    "save_spec",
+    "to_toml",
+]
 
 
 # --------------------------------------------------------------------------- #
@@ -264,6 +272,11 @@ class SweepSpec:
     parameters: list[ParameterSpec]
     touchstone: TouchstoneSpec = field(default_factory=TouchstoneSpec)
 
+    # Named values and conditions that decide which configurations are viable.
+    # Empty by default, so a plain Cartesian sweep behaves exactly as before.
+    symbols: Symbols = field(default_factory=Symbols)
+    constraints: list[Constraint] = field(default_factory=list)
+
     # Copied into the output directory so a result set carries its own
     # definition and can be reproduced without hunting for the original file.
     source_path: Path | None = None
@@ -276,14 +289,73 @@ class SweepSpec:
         if len(set(names)) != len(names):
             raise SpecError(f"duplicate parameter names: {names}")
 
+        # A name clash or a typo is a specification error, not a run-time
+        # surprise: catch it here so a long sweep cannot start and then fail
+        # hours in.
+        check_name_clashes(names, self.symbols)
+        self.symbols.validate(names)
+
+        available = set(names) | set(self.symbols.constants)
+        for constraint in self.constraints:
+            unknown = sorted(referenced_names(constraint.expr) - available)
+            if unknown:
+                raise SpecError(
+                    f"constraint {constraint.expr!r} uses unknown name(s): "
+                    + ", ".join(unknown))
+
+    # -- size ------------------------------------------------------------- #
+
+    @property
+    def n_combinations(self) -> int:
+        """Size of the full Cartesian product, before constraints."""
+        return int(np.prod([len(p) for p in self.parameters]))
+
     @property
     def total_runs(self) -> int:
-        """Number of configurations in the sweep."""
-        return int(np.prod([len(p) for p in self.parameters]))
+        """Number of configurations actually run, after constraints."""
+        if not self.constraints:
+            return self.n_combinations
+        return sum(1 for _ in self.combinations())
+
+    @property
+    def n_filtered(self) -> int:
+        """Configurations removed by constraints."""
+        return self.n_combinations - self.total_runs
 
     def parameter_names(self) -> list[str]:
         """Parameter names, fastest-varying first."""
         return [p.name for p in self.parameters]
+
+    # -- generation -------------------------------------------------------- #
+
+    def _surviving(self) -> Iterator[dict[str, float]]:
+        """Yield the configurations that satisfy every constraint."""
+        value_lists = [p.values for p in reversed(self.parameters)]
+        names = list(reversed(self.parameter_names()))
+
+        for combo in itertools.product(*value_lists):
+            values = {name: float(v) for name, v in zip(names, combo)}
+            if self._accepts(values):
+                yield values
+
+    def _accepts(self, values: dict[str, float]) -> bool:
+        """
+        True when every constraint holds for one configuration.
+
+        A constant or a constraint can fail to *evaluate* for some configurations
+        even though it is well formed — `1/(ratio - 1)` is the obvious case. That
+        is a property of the sweep, not of the expression, so the failure is
+        re-raised with the offending values attached; without them the message
+        names an expression but not the point in the sweep that broke it.
+        """
+        if not self.constraints:
+            return True
+        try:
+            scope = self.symbols.resolve(values)
+            return all(c.holds(scope) for c in self.constraints)
+        except SpecError as exc:
+            rendered = ", ".join(f"{k}={v:g}" for k, v in values.items())
+            raise SpecError(f"at {rendered}: {exc}") from None
 
     def combinations(self) -> Iterator[tuple[int, dict[str, float]]]:
         """
@@ -296,22 +368,28 @@ class SweepSpec:
         Iteration order is such that the FIRST parameter varies fastest, which
         is the reverse of `itertools.product`'s natural order — hence the
         reversal before and after.
-        """
-        value_lists = [p.values for p in reversed(self.parameters)]
-        names = list(reversed(self.parameter_names()))
 
+        Constraints are applied before the ID is assigned, so the surviving runs
+        are numbered contiguously from 1 with no gaps. A gap would look like a
+        failed solve to anything reading the run IDs, and the Touchstone files
+        would carry numbers that no longer match their position in the sweep.
+        """
         run_id = 1
-        for combo in itertools.product(*value_lists):
-            values = {name: float(v) for name, v in zip(names, combo)}
+        for values in self._surviving():
             yield run_id, values
             run_id += 1
 
     def summary(self) -> str:
         """One-line description, for logging before a long run."""
         parts = [f"{p.name} x{len(p)}" for p in self.parameters]
-        return (f"{self.total_runs} runs: "
+        text = (f"{self.total_runs} runs: "
                 + " , ".join(parts)
                 + "  (first parameter varies fastest)")
+        if self.constraints:
+            text += (f"\n{self.n_filtered} of {self.n_combinations} "
+                     f"combinations removed by {len(self.constraints)} "
+                     "constraint(s)")
+        return text
 
 
 # --------------------------------------------------------------------------- #
@@ -385,8 +463,40 @@ def parse_spec(path: str | Path) -> SweepSpec:
         prefix=prefix,
         parameters=parameters,
         touchstone=touchstone,
+        symbols=_parse_constants(raw.get("constants", {})),
+        constraints=_parse_constraints(raw.get("constraint", [])),
         source_path=source,
     )
+
+
+def _parse_constants(table: Any) -> Symbols:
+    """
+    Read `[constants]`.
+
+    Each value is a number or an expression string; strings are kept as text and
+    evaluated per configuration, which is what lets a derived symbol such as
+    `a_max` depend on the swept `ratio`.
+    """
+    if not isinstance(table, dict):
+        raise SpecError("[constants] must be a table of name = value pairs")
+    return Symbols(constants=dict(table))
+
+
+def _parse_constraints(entries: Any) -> list[Constraint]:
+    """Read `[[constraint]]` tables, each with an `expr`."""
+    if not isinstance(entries, list):
+        raise SpecError("[[constraint]] must be an array of tables")
+
+    constraints = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict) or "expr" not in entry:
+            raise SpecError(
+                f"[[constraint]] #{index + 1} has no 'expr'")
+        try:
+            constraints.append(Constraint(str(entry["expr"])))
+        except SpecError as exc:
+            raise SpecError(f"[[constraint]] #{index + 1}: {exc}") from exc
+    return constraints
 
 
 def copy_spec_to_output(spec: SweepSpec) -> Path | None:
@@ -501,7 +611,35 @@ def to_toml(spec: SweepSpec) -> str:
             lines.append("")
         lines.extend(_parameter_lines(param))
 
+    # Constants and constraints go last: they refer to the parameters above, so
+    # reading the file top to bottom introduces every name before it is used.
+    if spec.symbols.constants:
+        lines.append("")
+        lines.extend(_constant_lines(spec.symbols))
+
+    for constraint in spec.constraints:
+        lines.append("")
+        lines.append("[[constraint]]")
+        lines.append(f"expr = {_toml_string(constraint.expr)}")
+
     return "\n".join(lines) + "\n"
+
+
+def _constant_lines(symbols: Symbols) -> list[str]:
+    """
+    Serialise `[constants]`, preserving declaration order.
+
+    Numbers are written as numbers and expressions as strings, so a reload
+    distinguishes a literal from a derived symbol and does not try to parse
+    `0.4` as an expression.
+    """
+    lines = ["[constants]"]
+    for name, value in symbols.constants.items():
+        if isinstance(value, str):
+            lines.append(f"{name} = {_toml_string(value)}")
+        else:
+            lines.append(f"{name} = {_toml_number(value)}")
+    return lines
 
 
 def save_spec(spec: SweepSpec, path: str | Path) -> Path:

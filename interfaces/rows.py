@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from sweeprunner.spec import ParameterSpec, SpecError
+from sweeprunner.spec import Constraint, ParameterSpec, SpecError, Symbols
 
 
 @dataclass
@@ -107,3 +107,76 @@ def row_from_spec(param: ParameterSpec) -> ParameterRow:
         step=text(origin["step"]) if "step" in origin else "",
         count=str(int(origin["count"])) if "count" in origin else "",
     )
+
+
+# --------------------------------------------------------------------------- #
+# Constants and constraints, as edited in the GUI
+# --------------------------------------------------------------------------- #
+
+def symbols_from_text(text: str) -> Symbols:
+    """
+    Parse the constants pane: one `name = value` per line.
+
+    A value is a number, or an expression written bare or in quotes. The TOML
+    form distinguishes the two by type, but a plain text pane cannot, so the
+    distinction is made by trying a number first — which is unambiguous, because
+    a numeric expression and a literal parse to the same thing anyway.
+    """
+    constants: dict[str, float | str] = {}
+
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "=" not in line:
+            raise SpecError(
+                f"constants line {lineno}: expected 'name = value', got {line!r}")
+
+        name, value = line.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not name:
+            raise SpecError(f"constants line {lineno}: missing name")
+        if not value:
+            raise SpecError(f"constants line {lineno}: {name} has no value")
+
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+
+        try:
+            constants[name] = float(value)
+        except ValueError:
+            constants[name] = value
+
+    return Symbols(constants=constants)
+
+
+def symbols_to_text(symbols: Symbols) -> str:
+    """Render constants for the pane, declaration order preserved."""
+    return "\n".join(
+        f"{name} = {value!r}" if isinstance(value, str) else f"{name} = {value:g}"
+        for name, value in symbols.constants.items()
+    )
+
+
+def constraints_from_text(text: str) -> list[Constraint]:
+    """
+    Parse the constraints pane: one boolean expression per line.
+
+    Blank lines and `#` comments are ignored, so the pane can be annotated.
+    """
+    constraints = []
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            constraints.append(Constraint(line))
+        except SpecError as exc:
+            raise SpecError(f"constraint line {lineno}: {exc}") from exc
+    return constraints
+
+
+def constraints_to_text(constraints: list[Constraint]) -> str:
+    """Render constraints for the pane."""
+    return "\n".join(constraint.expr for constraint in constraints)

@@ -22,7 +22,14 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from interfaces.rows import ParameterRow, row_from_spec as _row_from_spec
+from interfaces.rows import (
+    ParameterRow,
+    constraints_from_text,
+    constraints_to_text,
+    row_from_spec as _row_from_spec,
+    symbols_from_text,
+    symbols_to_text,
+)
 from sweeprunner.runner import RunRecord, run_sweep
 from sweeprunner.spec import (
     SpecError,
@@ -60,6 +67,7 @@ class SweepRunnerApp(ttk.Frame):
         self._queue: queue.Queue = queue.Queue()
         self._worker: threading.Thread | None = None
         self._abort = threading.Event()
+        self._preview_job: str | None = None
 
         self._build()
         self._refresh_preview()
@@ -129,6 +137,41 @@ class SweepRunnerApp(ttk.Frame):
                  "first, the slowest-changing parameter last.",
             foreground="#555",
         ).grid(row=2, column=0, sticky="w", pady=(6, 0))
+
+        # ---- constants and constraints ----
+        # Placed between the parameters and the touchstone section because they
+        # constrain the parameter list above; a constraint refers to parameter
+        # names and to constants declared here.
+        limits = ttk.LabelFrame(self, text="Constants and constraints", padding=8)
+        limits.grid(row=row, column=0, sticky="ew", pady=(0, 8))
+        limits.columnconfigure(0, weight=1)
+        limits.columnconfigure(1, weight=1)
+        row += 1
+
+        ttk.Label(limits, text="Constants (name = number or expression)").grid(
+            row=0, column=0, sticky="w")
+        ttk.Label(limits, text="Constraints (one condition per line)").grid(
+            row=0, column=1, sticky="w", padx=(8, 0))
+
+        self.constants_text = tk.Text(limits, height=5, width=34, wrap="none")
+        self.constants_text.grid(row=1, column=0, sticky="nsew")
+        self.constraints_text = tk.Text(limits, height=5, width=34, wrap="none")
+        self.constraints_text.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
+
+        # Editing either pane changes the surviving run count, so the preview is
+        # refreshed on a short idle delay rather than only on button press.
+        for widget in (self.constants_text, self.constraints_text):
+            widget.bind("<KeyRelease>", self._schedule_preview)
+
+        ttk.Label(
+            limits,
+            text="Constants are evaluated in order and may use swept parameter "
+                 "names, so a limit can depend on the configuration. "
+                 "A configuration runs only if every constraint holds.",
+            foreground="#555",
+            wraplength=760,
+            justify="left",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         # ---- touchstone ----
         ts = ttk.LabelFrame(self, text="Touchstone", padding=8)
@@ -368,9 +411,20 @@ class SweepRunnerApp(ttk.Frame):
         self.rows = [_row_from_spec(param) for param in spec.parameters]
         self._selected_row = 0
 
+        self.constants_text.delete("1.0", "end")
+        self.constants_text.insert("1.0", symbols_to_text(spec.symbols))
+        self.constraints_text.delete("1.0", "end")
+        self.constraints_text.insert("1.0", constraints_to_text(spec.constraints))
+
         self._render_rows()
         self._refresh_preview()
         self._append_log(f"loaded {path}")
+
+    def _schedule_preview(self, _event=None) -> None:
+        """Refresh the preview shortly after typing stops."""
+        if self._preview_job is not None:
+            self.after_cancel(self._preview_job)
+        self._preview_job = self.after(300, self._refresh_preview)
 
     def _append_log(self, message: str) -> None:
         """Add one line to the log pane."""
@@ -403,10 +457,14 @@ class SweepRunnerApp(ttk.Frame):
             prefix=self.prefix.get().strip() or "sweep",
             parameters=parameters,
             touchstone=touchstone,
+            symbols=symbols_from_text(self.constants_text.get("1.0", "end")),
+            constraints=constraints_from_text(
+                self.constraints_text.get("1.0", "end")),
         )
 
     def _refresh_preview(self) -> None:
         """Show the run count and the first configurations."""
+        self._preview_job = None
         try:
             spec = self._build_spec()
         except (SpecError, ValueError) as exc:

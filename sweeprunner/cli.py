@@ -29,6 +29,16 @@ def _print_preview(spec, limit: int = 5) -> None:
     print(f"format  : {spec.touchstone.format}, "
           f"ref_ohms: {spec.touchstone.ref_ohms if spec.touchstone.renormalises else 'CST default'}")
 
+    if spec.symbols.constants:
+        print("\nconstants:")
+        for name, value in spec.symbols.constants.items():
+            print(f"  {name} = {value}")
+
+    if spec.constraints:
+        print("\nconstraints (a configuration must satisfy all of them):")
+        for constraint in spec.constraints:
+            print(f"  {constraint.expr}")
+
     print(f"\nfirst {limit} configurations (fastest-varying parameter last on each line):")
     for run_id, values in spec.combinations():
         rendered = "  ".join(f"{k}={v:g}" for k, v in values.items())
