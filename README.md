@@ -220,9 +220,12 @@ from the results, so a three-port structure produces `.s3p` with no configuratio
 **Terms are discovered by default.** The runner enumerates every S-parameter in
 the results tree and orders them by parsing the port indices out of each name, so
 it works for Floquet ports (`SZmax(1),Zmax(2)`), plain waveguide ports (`S1,2`)
-and any port count. Set `output.touchstone.terms` explicitly only when discovery
+and any port count. Discovery happens **after the first solve**, not at startup:
+the project is saved without results and the tree is cleared before the first
+run, so before a solve there is nothing to read. The resolved names are reused
+for every later run. Set `output.touchstone.terms` explicitly when discovery
 cannot be trusted, e.g. when the tree holds S-parameters from several port
-groups.
+groups -- that also lets the port count and file extension be known up front.
 
 **No CST Touchstone export is used.** CST's own exporter has a tendency to stall;
 the runner reads the result items directly and writes the file itself.
@@ -343,9 +346,9 @@ begins. Two consequences:
 Safety:
 
 - Nothing is read back from an earlier run. Every Touchstone file and navigator
-  row is already on disk, the S-parameter item names are resolved once before
-  the loop, and `capture_s_matrix` reads `run_id=0`, which is the *current* run
-  (confirmed by CST's own GUI), not the first.
+  row is already on disk, the S-parameter item names are resolved once from the
+  first solve's tree, and `capture_s_matrix` reads `run_id=0`, which is the
+  *current* run (confirmed by CST's own GUI), not the first.
 - Only successful runs count towards the interval, so N means "N results added
   to the output directory".
 - A failed clear is printed as a warning and does not fail the sweep; the

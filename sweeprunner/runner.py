@@ -336,26 +336,31 @@ def run_sweep(
         print(f"CST     : {discovery.describe(session.install)}")
         print(f"project : {spec.project_path}")
 
-        # Inventory the results tree before anything depends on it. If the
-        # naming is not what was assumed, this is the output that shows it.
+        # Inventory the results tree before anything depends on it. An empty tree
+        # here is normal -- the project is saved without results and is cleared
+        # before the first run -- so this is a record of what was there, not a
+        # precondition.
         print("\n--- results inventory ---")
         print(session.describe_results())
 
-        # ---- discover the S-parameter terms once, before the loop ----
-        terms = spec.touchstone.terms
-        if spec.touchstone.discovers_terms:
-            discovered = session.s_parameter_tree_items()
-            terms, n_ports = order_terms(discovered)
-            print(f"\ndiscovered {len(terms)} S-parameters across {n_ports} ports")
-            for name in terms:
-                print(f"    {name}")
-        else:
+        # ---- S-parameter terms ----
+        # Explicit terms are checked up front. Discovered terms cannot be: they
+        # live in the results tree, the project is saved without results, and the
+        # tree is cleared before the first run -- so before a solve there is
+        # nothing to read. Resolution is deferred to just after the first solve
+        # and reused for every run after it.
+        terms = list(spec.touchstone.terms)
+        n_ports = 0
+        extension = ""
+        resolve_terms = spec.touchstone.discovers_terms
+        if not resolve_terms:
             terms, n_ports = order_terms(terms)
+            extension = touchstone_extension(n_ports)
             print(f"\nexplicit terms: {len(terms)} across {n_ports} ports")
             for name in terms:
                 print(f"    {name}")
-
-        extension = touchstone_extension(n_ports)
+        else:
+            print("\nterms     : discovered from the tree after the first solve")
 
         print(f"\n--- sweep: {total} run(s) ---")
         print(f"parameters: {parameter_names}  (first varies fastest)")
@@ -366,7 +371,7 @@ def run_sweep(
             for constraint in spec.constraints:
                 print(f"    {constraint.expr}")
         print(f"output    : {spec.output_dir}")
-        print(f"extension : {extension}")
+        print(f"extension : {extension or '(from port count, after the first solve)'}")
         print(f"format    : {spec.touchstone.format}, "
               f"reference: "
               f"{spec.touchstone.ref_ohms if spec.touchstone.renormalises else 'CST default'}")
@@ -410,9 +415,10 @@ def run_sweep(
 
             # Nothing below reads an earlier run's results: every Touchstone file
             # and navigator row is already on disk, the S-parameter term names
-            # were resolved once before the loop, and `capture_s_matrix` reads
-            # run_id=0, which is the current run. So the accumulated history can
-            # go before the solve that would otherwise have to save all of it.
+            # were resolved once from the first solve's tree, and
+            # `capture_s_matrix` reads run_id=0, which is the current run. So the
+            # accumulated history can go before the solve that would otherwise
+            # have to save all of it.
             if clear_results_every and since_clear >= clear_results_every:
                 try:
                     session.clear_results()
@@ -442,6 +448,20 @@ def run_sweep(
                         on_stage=on_stage, poll_s=stage_poll_s)
                 else:
                     record.solve_seconds = session.solve()
+
+                # First solve of the sweep: the tree now holds a real result set,
+                # so the terms can finally be read. Resolved once and reused, as
+                # clearing the tree mid-sweep would otherwise lose them.
+                if resolve_terms:
+                    discovered = session.s_parameter_tree_items()
+                    terms, n_ports = order_terms(discovered)
+                    extension = touchstone_extension(n_ports)
+                    resolve_terms = False
+                    print(f"\ndiscovered {len(terms)} S-parameters across "
+                          f"{n_ports} ports (extension {extension})")
+                    for name in terms:
+                        print(f"    {name}")
+                    print()
 
                 s_mat, freqs, ref_ohms = capture_s_matrix(
                     session, terms, n_ports,
